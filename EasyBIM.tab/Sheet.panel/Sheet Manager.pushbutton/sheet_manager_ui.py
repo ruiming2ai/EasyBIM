@@ -1886,7 +1886,9 @@ class SheetManagerWindow(forms.WPFWindow):
         except Exception as err:
             LOGGER.debug("Failed to save print set: %s", err)
             self._alert("Failed to create or update the print set.",
-                        expanded=str(err), title="Save Print Set")
+                        expanded=u"{0}\n\n{1}".format(
+                            err, traceback.format_exc()),
+                        title="Save Print Set")
             return
         message = ["Print set saved: {0}".format(dialog.result),
                    "Sheets included: {0}".format(len(printable))]
