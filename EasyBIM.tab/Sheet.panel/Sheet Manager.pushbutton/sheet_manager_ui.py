@@ -1078,18 +1078,23 @@ class SheetManagerWindow(forms.WPFWindow):
         if not excel_path:
             return
         try:
-            read_result = excel_print_sets.read_visible_excel_rows(excel_path)
+            tables = excel_print_sets.read_workbook_tables(excel_path)
+            source = excel_print_sets.default_source(tables)
         except excel_print_sets.UnsupportedExcelFile as error:
             self._alert(str(error), title="Load Customized Excel")
             return
         except Exception as error:
             LOGGER.debug("Failed to read customized Excel: %s", error)
             self._alert("Failed to import the Excel file.",
-                        expanded=str(error), title="Load Customized Excel")
+                        expanded=u"{0}\n\n{1}".format(
+                            error, traceback.format_exc()),
+                        title="Load Customized Excel")
             return
 
+        rows = excel_print_sets.build_import_rows(
+            excel_print_sets.table_by_name(tables, source.sheet_name), source)
         session = excel_print_sets.ExcelPrintSetSession(
-            read_result.rows, smrevit.collect_sheets(self._doc))
+            rows, smrevit.collect_sheets(self._doc))
         template_options = smrevit.collect_sheet_template_options(self._doc)
         comparison_sources = smcompare.collect_sources(self._doc)
 
@@ -1100,7 +1105,7 @@ class SheetManagerWindow(forms.WPFWindow):
 
         dialog = self._show_dialog(dialogs.LoadCustomizedExcelWindow(
             "LoadCustomizedExcelDialog.xaml", excel_path, session,
-            read_result.warning, template_options, comparison_sources,
+            tables, source, template_options, comparison_sources,
             compare_source))
         if not dialog.result:
             return

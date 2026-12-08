@@ -345,17 +345,103 @@ class ExcelPrintSetsTests(unittest.TestCase):
             workbook_path = os.path.join(temp_dir, "Visible Rows.xlsx")
             _write_test_xlsx(workbook_path)
 
-            result = module.read_visible_excel_rows(workbook_path)
+            tables = module.read_workbook_tables(workbook_path)
+            source = module.default_source(tables)
+            rows = module.build_import_rows(
+                module.table_by_name(tables, source.sheet_name), source)
 
-            self.assertEqual(result.reader, "ooxml")
+            self.assertEqual((source.sheet_name, source.number_col,
+                              source.name_col), ("Visible", 1, 3))
             self.assertEqual(
                 [(row.excel_row, row.sheet_number, row.sheet_name)
-                 for row in result.rows],
+                 for row in rows],
                 [(1, "A001", "First"), (3, "A003", "Third")]
             )
-            self.assertIsNotNone(result.warning)
         finally:
             shutil.rmtree(temp_dir)
+
+    def _tables_fixture(self, module):
+        hidden = module.ExcelTable("Hidden", False, [(1, {1: "X", 2: "Y"})])
+        rows = [
+            (1, {1: "Number", 2: "Discipline", 3: "Name"}),
+            (2, {1: "E1.0", 2: "E", 3: "Site"}),
+            (3, {1: "E2.0", 2: "E", 3: "Power"}),
+            (4, {1: "M1.0", 2: "M", 3: "Mech"}),
+            (5, {1: "M2.0", 3: "No discipline"}),
+            (6, {1: "E9.0", 2: "E", 3: "Hidden row"}),
+        ]
+        log = module.ExcelTable("Log", True, rows, hidden_rows=[6])
+        return [hidden, log]
+
+    def test_default_source_skips_hidden_worksheets(self):
+        module = _load_module()
+        tables = self._tables_fixture(module)
+        source = module.default_source(tables)
+        self.assertEqual(
+            (source.sheet_name, source.number_col, source.name_col),
+            ("Log", 1, 2))
+
+    def test_chosen_columns_and_filter_drive_import_rows(self):
+        module = _load_module()
+        table = self._tables_fixture(module)[1]
+        source = module.ExcelSource("Log", 1, 3, {2: set(["E"])})
+        rows = module.build_import_rows(table, source)
+        self.assertEqual(
+            [(row.excel_row, row.sheet_number, row.sheet_name)
+             for row in rows],
+            [(2, "E1.0", "Site"), (3, "E2.0", "Power")])
+        source.filters = {2: set([module.BLANK_VALUE])}
+        self.assertEqual(
+            [row.sheet_number for row in module.build_import_rows(
+                table, source)], ["M2.0"])
+
+    def test_filter_choices_follow_other_filters_like_excel(self):
+        module = _load_module()
+        table = self._tables_fixture(module)[1]
+        source = module.ExcelSource("Log", 1, 3, {2: set(["M"])})
+        own = module.filter_choices(table, source, 2)
+        self.assertEqual(
+            [(c.value, c.count, c.is_checked) for c in own],
+            [("Discipline", 1, False), ("E", 2, False), ("M", 1, True),
+             (module.BLANK_VALUE, 1, False)])
+        others = module.filter_choices(table, source, 1)
+        self.assertEqual([c.value for c in others], ["M1.0"])
+        self.assertTrue(all(c.is_checked for c in others))
+
+    def test_column_labels_and_description(self):
+        module = _load_module()
+        table = module.ExcelTable(
+            "Log", True, [(1, {1: "Number", 28: "x" * 50})],
+            hidden_cols=[28])
+        self.assertEqual(module.column_label(table, 1), "A - Number")
+        self.assertEqual(module.column_label(table, 28),
+                         "AB - " + "x" * 37 + "... (hidden)")
+        source = module.ExcelSource("Log", 1, 28, {28: set(["x"])})
+        self.assertEqual(
+            module.describe_source(source),
+            "Worksheet 'Log'  |  Sheet Number: column A  |  "
+            "Sheet Name: column AB  |  Filtered: column(s) AB")
+
+    def test_numbers_read_as_excel_shows_them(self):
+        module = _load_module()
+        self.assertEqual(module._number_text("101"), "101")
+        self.assertEqual(module._number_text("101.0"), "101")
+        self.assertEqual(module._number_text("1.1000000000000001"), "1.1")
+        self.assertEqual(module._number_text("2.25"), "2.25")
+        self.assertEqual(module._number_text("not a number"),
+                         "not a number")
+
+    def test_set_rows_drops_choices_keyed_by_old_rows(self):
+        module = _load_module()
+        rows = [module.ExcelImportRow(1, "A001", "First")]
+        session = module.ExcelPrintSetSession(rows, [])
+        result = session.validate()
+        result.number_discrepancies[0].is_selected = True
+        session.ignore_number_rows(result.number_discrepancies)
+        session.stage_renames(result.number_discrepancies)
+        session.set_rows([module.ExcelImportRow(1, "B001", "Other")])
+        self.assertEqual(len(session.validate().number_discrepancies), 1)
+        self.assertEqual(session.rows[0].sheet_number, "B001")
 
     def test_collect_print_set_names_sorts_existing_native_sets(self):
         module = _load_print_sets_module()

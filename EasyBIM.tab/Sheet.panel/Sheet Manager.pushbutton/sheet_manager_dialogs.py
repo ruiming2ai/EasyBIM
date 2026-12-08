@@ -10,6 +10,8 @@ clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 
 from System.Windows import Thickness
+from System.Windows import RoutedEventHandler
+from System.Windows.Controls.Primitives import ButtonBase
 from System.Windows.Controls import ComboBox
 from System.Windows.Controls import ComboBoxItem
 from System.Windows.Controls import Orientation
@@ -18,6 +20,8 @@ from System.Collections import ArrayList
 from System.Windows.Data import ListCollectionView, PropertyGroupDescription
 
 from pyrevit import forms
+
+from easybim import excel_print_sets
 
 import sheet_manager_state as state
 
@@ -170,24 +174,21 @@ class LoadFromSourceWindow(forms.WPFWindow):
 class LoadCustomizedExcelWindow(forms.WPFWindow):
     """Resolve Excel discrepancies before loading its matching sheet rows."""
 
-    def __init__(self, xaml_file_name, excel_path, session, warning=None,
+    def __init__(self, xaml_file_name, excel_path, session, tables, source,
                  template_options=None, comparison_sources=None,
                  comparison_reader=None):
         self._is_ready = False
         self.result = None
         self._session = session
-        self._warning = warning
+        self._tables = list(tables or [])
+        self._source = source
         self._validation = None
         self._template_options = list(template_options or [])
         self._comparison_reader = comparison_reader
         self._comparison_view = None
         forms.WPFWindow.__init__(self, xaml_file_name)
         self.file_tb.Text = excel_path
-        self.warning_tb.Text = warning or u""
-        if warning:
-            self.show_element(self.warning_tb)
-        else:
-            self.hide_element(self.warning_tb)
+        self._show_source()
         for kind, source_id, label in comparison_sources or []:
             _add_combo_item(self.comparison_source_cb, label, (kind, source_id))
         self.compare_b.IsEnabled = bool(comparison_sources and comparison_reader)
@@ -197,6 +198,54 @@ class LoadCustomizedExcelWindow(forms.WPFWindow):
             self.comparison_summary_tb.Text = "No Sheet Lists or saved Print Sets are available to compare."
         self._is_ready = True
         self._refresh_validation()
+
+    # ------------------------------------------- worksheet/columns/filter
+
+    def _table(self):
+        return excel_print_sets.table_by_name(
+            self._tables, self._source.sheet_name)
+
+    def _show_source(self):
+        self.source_tb.Text = excel_print_sets.describe_source(self._source)
+        self.clearfilters_b.IsEnabled = bool(self._source.filters)
+
+    def _apply_source(self, source):
+        """Re-read rows for a new worksheet/columns/filter. Staged
+        creations, renames and ignores are dropped with the old rows."""
+        self._source = source
+        self._session.set_rows(excel_print_sets.build_import_rows(
+            self._table(), source))
+        self._comparison_view = None
+        self.comparison_dg.ItemsSource = None
+        self.comparison_summary_tb.Text = \
+            "Rows changed. Click Compare to compare again."
+        self.comparison_warning_tb.Text = u""
+        self._show_source()
+        self._refresh_validation()
+
+    def source_clicked(self, sender, args):
+        del sender, args
+        dialog = ExcelSourceWindow(
+            "ExcelSourceDialog.xaml", self._tables, self._source)
+        dialog.Owner = self
+        dialog.ShowDialog()
+        if dialog.result is not None:
+            self._apply_source(dialog.result)
+
+    def filter_clicked(self, sender, args):
+        del sender, args
+        dialog = ExcelFilterWindow(
+            "ExcelFilterDialog.xaml", self._table(), self._source)
+        dialog.Owner = self
+        dialog.ShowDialog()
+        if dialog.result is not None:
+            self._apply_source(dialog.result)
+
+    def clear_filters_clicked(self, sender, args):
+        del sender, args
+        source = self._source.copy()
+        source.filters = {}
+        self._apply_source(source)
 
     def comparison_source_changed(self, sender, args):
         del sender, args
@@ -263,7 +312,7 @@ class LoadCustomizedExcelWindow(forms.WPFWindow):
         elif self._validation.number_discrepancies \
                 or self._validation.name_discrepancies:
             self.errormsg_tb.Text = \
-                u"Select discrepancies to create, rename, or skip and ignore; or correct Excel or Revit and reload this dialog."
+                u"Select discrepancies to create, rename, or ignore and load; change the worksheet, columns or filter; or correct Excel or Revit and reload this dialog."
             self.show_element(self.errormsg_block)
         else:
             self.errormsg_tb.Text = \
@@ -372,6 +421,217 @@ class LoadCustomizedExcelWindow(forms.WPFWindow):
         if not self.load_b.IsEnabled:
             return
         self.result = list(self._validation.final_rows)
+        self.Close()
+
+    def cancel_clicked(self, sender, args):
+        del sender, args
+        self.Close()
+
+
+class ExcelSourceWindow(forms.WPFWindow):
+    """Pick the worksheet and the sheet-number / sheet-name columns."""
+
+    PREVIEW_ROWS = 15
+
+    def __init__(self, xaml_file_name, tables, source):
+        self._is_ready = False
+        self.result = None
+        self._tables = list(tables or [])
+        self._source = source
+        forms.WPFWindow.__init__(self, xaml_file_name)
+        for table in self._tables:
+            label = table.name if table.visible \
+                else u"{0} (hidden)".format(table.name)
+            _add_combo_item(self.sheet_cb, label, table.name)
+        _select_combo_key(self.sheet_cb, source.sheet_name)
+        self._fill_columns(source.number_col, source.name_col)
+        self._is_ready = True
+        self._refresh_preview()
+
+    def _table(self):
+        return excel_print_sets.table_by_name(
+            self._tables, _combo_key(self.sheet_cb))
+
+    def _fill_columns(self, number_col, name_col):
+        table = self._table()
+        self.number_cb.Items.Clear()
+        self.name_cb.Items.Clear()
+        if table is None:
+            return
+        for index in table.column_indexes():
+            label = excel_print_sets.column_label(table, index)
+            _add_combo_item(self.number_cb, label, index)
+            _add_combo_item(self.name_cb, label, index)
+        _select_combo_key(self.number_cb, number_col)
+        _select_combo_key(self.name_cb, name_col)
+
+    def _chosen(self):
+        number_col = _combo_key(self.number_cb)
+        name_col = _combo_key(self.name_cb)
+        if self._table() is None or number_col is None or name_col is None:
+            return None
+        filters = {}
+        if _combo_key(self.sheet_cb) == self._source.sheet_name:
+            filters = self._source.copy().filters
+        return excel_print_sets.ExcelSource(
+            _combo_key(self.sheet_cb), number_col, name_col, filters)
+
+    def _refresh_preview(self):
+        source = self._chosen()
+        if source is None:
+            self.preview_dg.ItemsSource = None
+            self.preview_tb.Text = \
+                "This worksheet has no columns with values."
+            return
+        rows = excel_print_sets.build_import_rows(self._table(), source)
+        self.preview_dg.ItemsSource = rows[:self.PREVIEW_ROWS]
+        self.preview_tb.Text = (
+            u"{0} row(s) will be read. Rows hidden in Excel are skipped; "
+            u"the first row is not treated as a header.").format(len(rows))
+
+    def sheet_changed(self, sender, args):
+        del sender, args
+        if not self._is_ready:
+            return
+        self._is_ready = False
+        number_col, name_col = excel_print_sets.default_columns(
+            self._table())
+        self._fill_columns(number_col, name_col)
+        self._is_ready = True
+        self._refresh_preview()
+
+    def column_changed(self, sender, args):
+        del sender, args
+        if self._is_ready:
+            self._refresh_preview()
+
+    def ok_clicked(self, sender, args):
+        del sender, args
+        source = self._chosen()
+        if source is None:
+            forms.alert("Choose a worksheet and both columns.",
+                        title="Worksheet & Columns")
+            return
+        if source.number_col == source.name_col:
+            forms.alert("Sheet Number and Sheet Name must be different "
+                        "columns.", title="Worksheet & Columns")
+            return
+        self.result = source
+        self.Close()
+
+    def cancel_clicked(self, sender, args):
+        del sender, args
+        self.Close()
+
+
+class ExcelFilterWindow(forms.WPFWindow):
+    """Excel-style value filter, one column at a time; filters on
+    several columns combine (AND), and each list only offers the values
+    left by the other columns' filters."""
+
+    def __init__(self, xaml_file_name, table, source):
+        self._is_ready = False
+        self.result = None
+        self._table = table
+        self._working = source.copy()
+        self._column = None
+        self._choices = []
+        forms.WPFWindow.__init__(self, xaml_file_name)
+        # Checkboxes live in an item template: catch their clicks here.
+        self.values_lb.AddHandler(
+            ButtonBase.ClickEvent, RoutedEventHandler(self._value_clicked))
+        for index in table.column_indexes():
+            label = excel_print_sets.column_label(table, index)
+            if index in self._working.filters:
+                label += u"  [filtered]"
+            _add_combo_item(self.column_cb, label, index)
+        start = source.number_col
+        if source.filters:
+            start = sorted(source.filters)[0]
+        _select_combo_key(self.column_cb, start)
+        self._is_ready = True
+        self._load_column(_combo_key(self.column_cb))
+
+    def _commit_column(self):
+        """Store the checkboxes of the column on screen as its filter."""
+        if self._column is None:
+            return
+        checked = set(choice.value for choice in self._choices
+                      if choice.is_checked)
+        if len(checked) == len(self._choices):
+            self._working.filters.pop(self._column, None)
+        else:
+            self._working.filters[self._column] = checked
+
+    def _load_column(self, column):
+        self._column = column
+        self._choices = [] if column is None else \
+            excel_print_sets.filter_choices(
+                self._table, self._working, column)
+        self.search_tb.Text = u""
+        self._show_choices()
+
+    def _shown_choices(self):
+        text = (self.search_tb.Text or u"").strip().lower()
+        if not text:
+            return list(self._choices)
+        return [choice for choice in self._choices
+                if text in choice.value.lower()]
+
+    def _show_choices(self):
+        self.values_lb.ItemsSource = self._shown_choices()
+        self._update_count()
+
+    def column_changed(self, sender, args):
+        del sender, args
+        if not self._is_ready:
+            return
+        self._commit_column()
+        self._load_column(_combo_key(self.column_cb))
+
+    def search_changed(self, sender, args):
+        del sender, args
+        if self._is_ready:
+            self._show_choices()
+
+    def _update_count(self):
+        checked = len([c for c in self._choices if c.is_checked])
+        self.count_tb.Text = u"{0} of {1} value(s) selected".format(
+            checked, len(self._choices))
+
+    def _value_clicked(self, sender, args):
+        del sender, args
+        self._update_count()
+
+    def _set_shown(self, checked):
+        for choice in self._shown_choices():
+            choice.is_checked = checked
+        self.values_lb.Items.Refresh()
+        self._update_count()
+
+    def select_all_clicked(self, sender, args):
+        del sender, args
+        self._set_shown(True)
+
+    def none_clicked(self, sender, args):
+        del sender, args
+        self._set_shown(False)
+
+    def clear_column_clicked(self, sender, args):
+        del sender, args
+        for choice in self._choices:
+            choice.is_checked = True
+        self.values_lb.Items.Refresh()
+        self._update_count()
+
+    def ok_clicked(self, sender, args):
+        del sender, args
+        if self._choices and not any(c.is_checked for c in self._choices):
+            forms.alert("Check at least one value, or click Cancel.",
+                        title="Filter")
+            return
+        self._commit_column()
+        self.result = self._working
         self.Close()
 
     def cancel_clicked(self, sender, args):

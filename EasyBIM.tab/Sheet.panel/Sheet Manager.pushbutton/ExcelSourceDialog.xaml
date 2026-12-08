@@ -1,0 +1,68 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Worksheet &amp; Columns"
+        Height="560"
+        Width="720"
+        MinHeight="420"
+        MinWidth="560"
+        ShowInTaskbar="False"
+        ResizeMode="CanResizeWithGrip"
+        WindowStartupLocation="CenterOwner">
+    <Grid Margin="12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <TextBlock Grid.Row="0" Grid.Column="0" Text="Worksheet:"
+                   VerticalAlignment="Center" Margin="0,0,10,8"/>
+        <ComboBox x:Name="sheet_cb" Grid.Row="0" Grid.Column="1" MinHeight="28"
+                  Margin="0,0,0,8" SelectionChanged="sheet_changed"/>
+        <TextBlock Grid.Row="1" Grid.Column="0" Text="Sheet Number column:"
+                   VerticalAlignment="Center" Margin="0,0,10,8"/>
+        <ComboBox x:Name="number_cb" Grid.Row="1" Grid.Column="1" MinHeight="28"
+                  Margin="0,0,0,8" SelectionChanged="column_changed"/>
+        <TextBlock Grid.Row="2" Grid.Column="0" Text="Sheet Name column:"
+                   VerticalAlignment="Center" Margin="0,0,10,8"/>
+        <ComboBox x:Name="name_cb" Grid.Row="2" Grid.Column="1" MinHeight="28"
+                  Margin="0,0,0,8" SelectionChanged="column_changed"/>
+        <TextBlock x:Name="preview_tb" Grid.Row="3" Grid.ColumnSpan="2"
+                   Foreground="DimGray" TextWrapping="Wrap" Margin="0,4,0,6"/>
+        <DataGrid x:Name="preview_dg" Grid.Row="4" Grid.ColumnSpan="2"
+                  AutoGenerateColumns="False" IsReadOnly="True" RowHeaderWidth="0"
+                  CanUserAddRows="False" CanUserDeleteRows="False" CanUserSortColumns="False"
+                  HorizontalGridLinesBrush="#DEDEDE" VerticalGridLinesBrush="#DEDEDE">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Excel Row" Binding="{Binding excel_row}" Width="80"/>
+                <DataGridTextColumn Header="Sheet Number" Binding="{Binding sheet_number}" Width="160"/>
+                <DataGridTextColumn Header="Sheet Name" Binding="{Binding sheet_name}" Width="*"/>
+            </DataGrid.Columns>
+        </DataGrid>
+        <DockPanel Grid.Row="5" Grid.ColumnSpan="2" Margin="0,12,0,0" LastChildFill="False">
+            <TextBlock Text="Changing these clears staged creations, renames and ignores."
+                       Foreground="DimGray" VerticalAlignment="Center" DockPanel.Dock="Left"/>
+            <Button x:Name="cancel_b"
+                    Content="Cancel"
+                    IsCancel="True"
+                    Height="28"
+                    MinWidth="90"
+                    DockPanel.Dock="Right"
+                    Click="cancel_clicked"/>
+            <Button x:Name="ok_b"
+                    Content="OK"
+                    IsDefault="True"
+                    Height="28"
+                    MinWidth="90"
+                    Margin="0,0,8,0"
+                    DockPanel.Dock="Right"
+                    Click="ok_clicked"/>
+        </DockPanel>
+    </Grid>
+</Window>
