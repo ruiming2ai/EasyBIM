@@ -435,23 +435,28 @@ def save_ordered_print_set(doc, print_set_name, printable_rows, DB, framework,
     print_mgr = doc.PrintManager
     existing_set = _find_print_set_by_name(doc, DB, framework, print_set_name)
 
-    if existing_set is not None:
-        with revit.Transaction("Remove Existing Print Set", doc=doc):
-            print_mgr.ViewSheetSetting.CurrentViewSheetSet = existing_set
-            print_mgr.ViewSheetSetting.Delete()
-
-    with revit.Transaction("Create Print Set from Sheet List", doc=doc):
+    with revit.Transaction("Save Print Set", doc=doc):
+        # Revit only exposes ViewSheetSetting once the range is Select.
         print_mgr.PrintRange = DB.PrintRange.Select
-        view_sheet_setting = print_mgr.ViewSheetSetting
-        view_sheet_setting.CurrentViewSheetSet.IsAutomatic = False
-        view_sheet_setting.CurrentViewSheetSet.OrderedViewList = ordered_views
-        view_sheet_setting.SaveAs(print_set_name)
+        setting = print_mgr.ViewSheetSetting
+        if existing_set is not None:
+            # Update in place: same element, no delete-and-recreate.
+            setting.CurrentViewSheetSet = existing_set
+        else:
+            # Build from the in-session set so no other saved set is edited.
+            setting.CurrentViewSheetSet = setting.InSession
+        current = setting.CurrentViewSheetSet
+        current.IsAutomatic = False
+        current.OrderedViewList = ordered_views
+        if existing_set is not None:
+            setting.Save()
+        else:
+            setting.SaveAs(print_set_name)
 
-    saved_set = _find_print_set_by_name(doc, DB, framework, print_set_name)
-    if saved_set is not None:
-        with revit.Transaction("Activate Print Set", doc=doc):
-            print_mgr.PrintRange = DB.PrintRange.Select
-            print_mgr.ViewSheetSetting.CurrentViewSheetSet = saved_set
+        saved_set = _find_print_set_by_name(
+            doc, DB, framework, print_set_name)
+        if saved_set is not None:
+            setting.CurrentViewSheetSet = saved_set
         print_mgr.Apply()
 
     return saved_set
