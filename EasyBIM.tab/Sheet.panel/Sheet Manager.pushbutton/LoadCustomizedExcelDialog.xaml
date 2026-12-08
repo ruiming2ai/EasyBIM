@@ -17,11 +17,25 @@
     <DockPanel Margin="12">
         <StackPanel DockPanel.Dock="Top">
             <TextBlock Text="Load sheets from a customized Excel file" FontSize="18" FontWeight="SemiBold"/>
-            <TextBlock Text="The first visible worksheet and its first two visible columns are read as sheet number and sheet name. No header row is skipped."
+            <TextBlock Text="By default the first visible worksheet and its first two visible columns are read as sheet number and sheet name. Rows hidden in Excel are skipped; no header row is skipped."
                        Margin="0,5,0,0" Foreground="DimGray" TextWrapping="Wrap"/>
             <TextBlock x:Name="file_tb" Margin="0,8,0,0" TextTrimming="CharacterEllipsis"/>
-            <TextBlock x:Name="warning_tb" Margin="0,5,0,0" Foreground="#A15C00"
-                       TextWrapping="Wrap" Visibility="Collapsed"/>
+            <Grid Margin="0,8,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="source_tb" Grid.Column="0" VerticalAlignment="Center"
+                           FontWeight="SemiBold" TextWrapping="Wrap"/>
+                <Button x:Name="source_b" Grid.Column="1" Height="32" MinWidth="160" Margin="8,0,0,0"
+                        Content="Worksheet &amp; Columns…" Click="source_clicked"/>
+                <Button x:Name="filter_b" Grid.Column="2" Height="32" MinWidth="90" Margin="8,0,0,0"
+                        Content="Filter…" Click="filter_clicked"/>
+                <Button x:Name="clearfilters_b" Grid.Column="3" Height="32" MinWidth="100" Margin="8,0,0,0"
+                        Content="Clear Filters" Click="clear_filters_clicked"/>
+            </Grid>
             <Grid Margin="0,10,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>

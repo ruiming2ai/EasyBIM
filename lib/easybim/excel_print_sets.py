@@ -12,10 +12,6 @@ import zipfile
 
 
 SUPPORTED_EXTENSIONS = (".xlsx", ".xlsm")
-FALLBACK_WARNING = (
-    "Excel was not available, so the saved workbook data was read directly. "
-    "Filtered rows are skipped when they are saved as hidden in the workbook."
-)
 
 _MAIN_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
@@ -44,13 +40,6 @@ class ExcelImportRow(object):
         self.sheet_name = _safe_text(sheet_name)
         self.number = self.sheet_number
         self.name = self.sheet_name
-
-
-class ExcelReadResult(object):
-    def __init__(self, rows, warning=None, reader="ooxml"):
-        self.rows = list(rows or [])
-        self.warning = warning
-        self.reader = reader
 
 
 class DiscrepancyRow(object):
@@ -120,6 +109,18 @@ class ExcelPrintSetSession(object):
         self._accepted_number_row_ids = set()
         self._accepted_name_row_ids = set()
         self.set_model_sheets(model_sheets)
+
+    def set_rows(self, rows):
+        """Swap in rows read with another worksheet/columns/filter.
+
+        Staged choices are keyed by Excel row number, which now points at
+        different data, so they are dropped.
+        """
+        self.rows = list(rows or [])
+        self._creation_templates = {}
+        self._renamed_row_ids = set()
+        self._accepted_number_row_ids = set()
+        self._accepted_name_row_ids = set()
 
     def set_model_sheets(self, model_sheets):
         """Replace the model snapshot after immediate sheet creation."""
@@ -305,103 +306,261 @@ def normalize_key(value):
         return collapsed.lower()
 
 
-def read_visible_excel_rows(excel_path, prefer_com=True):
+BLANK_VALUE = u"(Blanks)"
+
+
+class ExcelTable(object):
+    """One worksheet: every row (hidden too) as {column_index: text}."""
+
+    def __init__(self, name, visible, rows, hidden_rows=None,
+                 hidden_cols=None):
+        self.name = _safe_text(name)
+        self.visible = bool(visible)
+        self.rows = list(rows or [])
+        self.hidden_rows = set(hidden_rows or [])
+        self.hidden_cols = set(hidden_cols or [])
+
+    def column_indexes(self):
+        used = set()
+        for _, cells in self.rows:
+            for index, text in cells.items():
+                if _safe_text(text).strip():
+                    used.add(index)
+        return sorted(used)
+
+    def visible_rows(self):
+        return [(excel_row, cells) for excel_row, cells in self.rows
+                if excel_row not in self.hidden_rows]
+
+
+class ExcelSource(object):
+    """Which worksheet and columns to load, plus Excel-style filters.
+
+    ``filters`` maps a column index to the set of allowed cell values
+    (cell text stripped; blank cells are BLANK_VALUE).
+    """
+
+    def __init__(self, sheet_name, number_col, name_col, filters=None):
+        self.sheet_name = _safe_text(sheet_name)
+        self.number_col = number_col
+        self.name_col = name_col
+        self.filters = dict(filters or {})
+
+    def copy(self):
+        return ExcelSource(
+            self.sheet_name, self.number_col, self.name_col,
+            dict((col, set(values))
+                 for col, values in self.filters.items()))
+
+
+def column_letter(index):
+    letters = u""
+    index = int(index)
+    while index > 0:
+        index, remainder = divmod(index - 1, 26)
+        letters = chr(ord("A") + remainder) + letters
+    return letters
+
+
+def column_label(table, index):
+    """``"C - Sheet Name"`` from the first non-blank visible cell."""
+    first = u""
+    for _, cells in table.visible_rows():
+        text = _safe_text(cells.get(index, u"")).strip()
+        if text:
+            first = text
+            break
+    if len(first) > 40:
+        first = first[:37] + u"..."
+    label = column_letter(index)
+    if first:
+        label = u"{0} - {1}".format(label, first)
+    if index in table.hidden_cols:
+        label += u" (hidden)"
+    return label
+
+
+def table_by_name(tables, name):
+    for table in tables or []:
+        if table.name == name:
+            return table
+    return None
+
+
+def default_columns(table):
+    """The first two visible used columns (the original contract)."""
+    columns = [index for index in table.column_indexes()
+               if index not in table.hidden_cols]
+    if len(columns) < 2:
+        columns = table.column_indexes()
+    if len(columns) < 2:
+        return None, None
+    return columns[0], columns[1]
+
+
+def default_source(tables):
+    """First visible worksheet with two usable columns."""
+    for table in tables or []:
+        if not table.visible:
+            continue
+        number_col, name_col = default_columns(table)
+        if number_col is not None:
+            return ExcelSource(table.name, number_col, name_col)
+    raise UnsupportedExcelFile(
+        "No visible worksheet has two columns to read sheet numbers and "
+        "names from.")
+
+
+def filter_value(text):
+    text = _safe_text(text).strip()
+    return text if text else BLANK_VALUE
+
+
+def _source_rows(table, source, skip_col=None):
+    """Visible rows passing every filter except ``skip_col``'s."""
+    rows = []
+    for excel_row, cells in table.visible_rows():
+        keep = True
+        for col, allowed in source.filters.items():
+            if col == skip_col:
+                continue
+            if filter_value(cells.get(col, u"")) not in allowed:
+                keep = False
+                break
+        if keep:
+            rows.append((excel_row, cells))
+    return rows
+
+
+def build_import_rows(table, source):
+    """ExcelImportRows for the chosen columns of the filtered visible rows.
+
+    Rows hidden in Excel stay skipped; no header row is skipped.
+    """
+    rows = []
+    for excel_row, cells in _source_rows(table, source):
+        sheet_number = _safe_text(cells.get(source.number_col, u""))
+        sheet_name = _safe_text(cells.get(source.name_col, u""))
+        if not normalize_key(sheet_number) and not normalize_key(sheet_name):
+            continue
+        rows.append(ExcelImportRow(excel_row, sheet_number, sheet_name))
+    return rows
+
+
+def _natural_key(text):
+    parts = re.split(r"(\d+)", _safe_text(text).lower())
+    return [(0, int(part), u"") if part.isdigit() else (1, 0, part)
+            for part in parts]
+
+
+class FilterChoice(object):
+    """One value row in the filter list (WPF binds is_checked/label)."""
+
+    def __init__(self, value, count, is_checked):
+        self.value = value
+        self.count = count
+        self.is_checked = bool(is_checked)
+        self.label = u"{0}  ({1})".format(value, count)
+
+
+def filter_choices(table, source, col):
+    """Excel-like value list for ``col``: values of rows passing the
+    other columns' filters, checked unless excluded by this column's."""
+    counts = {}
+    for _, cells in _source_rows(table, source, skip_col=col):
+        value = filter_value(cells.get(col, u""))
+        counts[value] = counts.get(value, 0) + 1
+    allowed = source.filters.get(col)
+    values = sorted((v for v in counts if v != BLANK_VALUE),
+                    key=_natural_key)
+    if BLANK_VALUE in counts:
+        values.append(BLANK_VALUE)
+    return [FilterChoice(value, counts[value],
+                         allowed is None or value in allowed)
+            for value in values]
+
+
+def describe_source(source):
+    text = u"Worksheet '{0}'  |  Sheet Number: column {1}  |  " \
+           u"Sheet Name: column {2}".format(
+               source.sheet_name, column_letter(source.number_col),
+               column_letter(source.name_col))
+    if source.filters:
+        text += u"  |  Filtered: column(s) {0}".format(u", ".join(
+            column_letter(col) for col in sorted(source.filters)))
+    return text
+
+
+def read_workbook_tables(excel_path):
+    """Every worksheet of an .xlsx/.xlsm as an ExcelTable, in tab order."""
     excel_path = _safe_text(excel_path)
     extension = os.path.splitext(excel_path)[1].lower()
     if extension not in SUPPORTED_EXTENSIONS:
         raise UnsupportedExcelFile(
-            "Only .xlsx and .xlsm files are supported."
-        )
-
-    if prefer_com:
-        try:
-            return _read_visible_rows_with_excel_com(excel_path)
-        except Exception:
-            pass
-
-    return _read_visible_rows_from_ooxml(excel_path)
-
-
-def _read_visible_rows_with_excel_com(excel_path):
-    if os.name != "nt":
-        raise UnsupportedExcelFile("Excel COM is available only on Windows.")
-
+            "Only .xlsx and .xlsm files are supported.")
     try:
-        import System
-        import clr
-        clr.AddReference("Microsoft.Office.Interop.Excel")
-    except Exception as import_err:
-        raise UnsupportedExcelFile(str(import_err))
-
-    excel_app = None
-    workbook = None
+        workbook = zipfile.ZipFile(
+            _memory_file(_read_file_bytes(excel_path)))
+    except Exception as open_err:
+        raise UnsupportedExcelFile(str(open_err))
     try:
-        excel_type = System.Type.GetTypeFromProgID("Excel.Application")
-        if excel_type is None:
-            raise UnsupportedExcelFile("Microsoft Excel is not installed.")
-        excel_app = System.Activator.CreateInstance(excel_type)
-        excel_app.DisplayAlerts = False
-        excel_app.Visible = False
-        workbook = excel_app.Workbooks.Open(excel_path, False, True)
-        worksheet = _first_visible_com_worksheet(workbook)
-        if worksheet is None:
-            raise UnsupportedExcelFile("No visible worksheets were found.")
-
-        used_range = worksheet.UsedRange
-        first_row = int(used_range.Row)
-        first_col = int(used_range.Column)
-        last_row = first_row + int(used_range.Rows.Count) - 1
-        last_col = first_col + int(used_range.Columns.Count) - 1
-        visible_cols = []
-        for col_index in range(first_col, last_col + 1):
-            try:
-                if bool(worksheet.Columns(col_index).Hidden):
-                    continue
-            except Exception:
-                pass
-            visible_cols.append(col_index)
-            if len(visible_cols) == 2:
-                break
-        if len(visible_cols) < 2:
-            raise UnsupportedExcelFile(
-                "The first visible worksheet must have two visible columns."
-            )
-
-        rows = []
-        for row_index in range(first_row, last_row + 1):
-            try:
-                if bool(worksheet.Rows(row_index).Hidden):
-                    continue
-            except Exception:
-                pass
-            sheet_number = _safe_text(worksheet.Cells(row_index, visible_cols[0]).Text)
-            sheet_name = _safe_text(worksheet.Cells(row_index, visible_cols[1]).Text)
-            if not normalize_key(sheet_number) and not normalize_key(sheet_name):
-                continue
-            rows.append(ExcelImportRow(row_index, sheet_number, sheet_name))
-        return ExcelReadResult(rows, warning=None, reader="excel")
+        shared_strings = _read_shared_strings(workbook)
+        tables = []
+        for name, visible, part_path in _sheet_parts(workbook):
+            tables.append(_read_table(
+                workbook, name, visible, part_path, shared_strings))
     finally:
-        if workbook is not None:
-            try:
-                workbook.Close(False)
-            except Exception:
-                pass
-        if excel_app is not None:
-            try:
-                excel_app.Quit()
-            except Exception:
-                pass
+        workbook.close()
+    if not tables:
+        raise UnsupportedExcelFile("No worksheets were found.")
+    return tables
 
 
-def _first_visible_com_worksheet(workbook):
-    for index in range(1, int(workbook.Worksheets.Count) + 1):
-        worksheet = workbook.Worksheets(index)
-        try:
-            if int(worksheet.Visible) == -1:
-                return worksheet
-        except Exception:
+def _sheet_parts(workbook):
+    workbook_root = _read_xml(workbook, "xl/workbook.xml")
+    rel_root = _read_xml(workbook, "xl/_rels/workbook.xml.rels")
+    relationships = {}
+    for rel in rel_root.findall(_REL_NS + "Relationship"):
+        rel_id = rel.attrib.get("Id")
+        if rel_id:
+            relationships[rel_id] = rel.attrib.get("Target", "")
+    sheets_root = workbook_root.find(_MAIN_NS + "sheets")
+    parts = []
+    if sheets_root is None:
+        return parts
+    for sheet in sheets_root.findall(_MAIN_NS + "sheet"):
+        target = relationships.get(sheet.attrib.get(_OFFICE_REL_NS + "id"))
+        if not target:
             continue
-    return None
+        if target.startswith("/"):
+            part_path = target.lstrip("/")
+        else:
+            part_path = posixpath.normpath(posixpath.join("xl", target))
+        state = sheet.attrib.get("state", "visible").lower()
+        parts.append((sheet.attrib.get("name", ""),
+                      state not in ("hidden", "veryhidden"), part_path))
+    return parts
+
+
+def _read_table(workbook, name, visible, part_path, shared_strings):
+    sheet_root = _read_xml(workbook, part_path)
+    hidden_cols = _hidden_column_indexes(sheet_root)
+    hidden_rows = set()
+    rows = []
+    sheet_data = sheet_root.find(_MAIN_NS + "sheetData")
+    if sheet_data is not None:
+        for row_node in sheet_data.findall(_MAIN_NS + "row"):
+            excel_row = _safe_int(row_node.attrib.get("r"), len(rows) + 1)
+            if row_node.attrib.get("hidden") in ("1", "true"):
+                hidden_rows.add(excel_row)
+            cells = {}
+            for cell in row_node.findall(_MAIN_NS + "c"):
+                col_index = _column_index_from_ref(cell.attrib.get("r", ""))
+                if col_index is None:
+                    continue
+                cells[col_index] = _cell_text(cell, shared_strings)
+            rows.append((excel_row, cells))
+    return ExcelTable(name, visible, rows, hidden_rows, hidden_cols)
 
 
 def _read_file_bytes(excel_path):
@@ -421,23 +580,6 @@ def _memory_file(data):
         from StringIO import StringIO
         return StringIO(data)
     return io.BytesIO(data)
-
-
-def _read_visible_rows_from_ooxml(excel_path):
-    try:
-        workbook = zipfile.ZipFile(
-            _memory_file(_read_file_bytes(excel_path)))
-    except Exception as open_err:
-        raise UnsupportedExcelFile(str(open_err))
-
-    try:
-        shared_strings = _read_shared_strings(workbook)
-        sheet_path = _get_first_visible_sheet_path(workbook)
-        rows = _read_sheet_rows_from_ooxml(workbook, sheet_path, shared_strings)
-    finally:
-        workbook.close()
-
-    return ExcelReadResult(rows, warning=FALLBACK_WARNING, reader="ooxml")
 
 
 def _parse_xml(data):
@@ -471,80 +613,13 @@ def _read_shared_strings(workbook):
     return strings
 
 
-def _get_first_visible_sheet_path(workbook):
-    workbook_root = _read_xml(workbook, "xl/workbook.xml")
-    rel_root = _read_xml(workbook, "xl/_rels/workbook.xml.rels")
-    relationships = {}
-    for rel in rel_root.findall(_REL_NS + "Relationship"):
-        rel_id = rel.attrib.get("Id")
-        target = rel.attrib.get("Target", "")
-        if rel_id:
-            relationships[rel_id] = target
-
-    sheets_root = workbook_root.find(_MAIN_NS + "sheets")
-    if sheets_root is None:
-        raise UnsupportedExcelFile("No worksheets were found.")
-
-    for sheet in sheets_root.findall(_MAIN_NS + "sheet"):
-        state = sheet.attrib.get("state", "visible").lower()
-        if state in ("hidden", "veryhidden"):
-            continue
-        rel_id = sheet.attrib.get(_OFFICE_REL_NS + "id")
-        target = relationships.get(rel_id)
-        if not target:
-            continue
-        if target.startswith("/"):
-            return target.lstrip("/")
-        return posixpath.normpath(posixpath.join("xl", target))
-
-    raise UnsupportedExcelFile("No visible worksheets were found.")
-
-
-def _read_sheet_rows_from_ooxml(workbook, sheet_path, shared_strings):
-    sheet_root = _read_xml(workbook, sheet_path)
-    hidden_cols = _hidden_column_indexes(sheet_root)
-    sheet_data = sheet_root.find(_MAIN_NS + "sheetData")
-    if sheet_data is None:
-        return []
-
-    row_data = []
-    visible_cols = []
-    for row_node in sheet_data.findall(_MAIN_NS + "row"):
-        if row_node.attrib.get("hidden") == "1":
-            continue
-        excel_row = _safe_int(row_node.attrib.get("r"), len(row_data) + 1)
-        cells = {}
-        for cell in row_node.findall(_MAIN_NS + "c"):
-            col_index = _column_index_from_ref(cell.attrib.get("r", ""))
-            if col_index is None or col_index in hidden_cols:
-                continue
-            value = _cell_text(cell, shared_strings)
-            cells[col_index] = value
-            if col_index not in visible_cols:
-                visible_cols.append(col_index)
-        row_data.append((excel_row, cells))
-
-    visible_cols = sorted(visible_cols)[:2]
-    if len(visible_cols) < 2:
-        return []
-
-    rows = []
-    for excel_row, cells in row_data:
-        sheet_number = _safe_text(cells.get(visible_cols[0], ""))
-        sheet_name = _safe_text(cells.get(visible_cols[1], ""))
-        if not normalize_key(sheet_number) and not normalize_key(sheet_name):
-            continue
-        rows.append(ExcelImportRow(excel_row, sheet_number, sheet_name))
-    return rows
-
-
 def _hidden_column_indexes(sheet_root):
     hidden_cols = set()
     cols_root = sheet_root.find(_MAIN_NS + "cols")
     if cols_root is None:
         return hidden_cols
     for col in cols_root.findall(_MAIN_NS + "col"):
-        if col.attrib.get("hidden") != "1":
+        if col.attrib.get("hidden") not in ("1", "true"):
             continue
         min_col = _safe_int(col.attrib.get("min"), 0)
         max_col = _safe_int(col.attrib.get("max"), min_col)
@@ -570,7 +645,24 @@ def _cell_text(cell, shared_strings):
         return ""
     if cell_type == "b":
         return "TRUE" if value == "1" else "FALSE"
+    if cell_type in ("", "n"):
+        return _number_text(value)
     return value
+
+
+def _number_text(value):
+    """Numbers as Excel shows them by default: 101 not 101.0, and no
+    binary noise such as 1.1000000000000001."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    if number != number or number in (float("inf"), float("-inf")):
+        return value
+    if number == int(number) and abs(number) < 1e15:
+        return u"{0}".format(int(number))
+    # repr, not str: Python 2's str() keeps only 12 significant digits.
+    return u"{0}".format(repr(float("%.15g" % number)))
 
 
 def _column_index_from_ref(cell_ref):

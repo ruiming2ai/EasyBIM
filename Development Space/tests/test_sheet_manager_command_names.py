@@ -16,6 +16,8 @@ DIALOG_XAMLS = [
     "LoadFromSourceDialog.xaml",
     "LoadCustomizedExcelDialog.xaml",
     "CreateSheetsFromTemplateDialog.xaml",
+    "ExcelSourceDialog.xaml",
+    "ExcelFilterDialog.xaml",
     "FilterByRevisionDialog.xaml",
     "FilterByParameterDialog.xaml",
     "SortDialog.xaml",
@@ -257,10 +259,30 @@ class SheetManagerBundleTests(unittest.TestCase):
         dialogs_source = (COMMAND_DIR / "sheet_manager_dialogs.py").read_text(
             encoding="utf-8")
         self.assertIn("def load_customized_excel", ui_source)
-        self.assertIn("read_visible_excel_rows", ui_source)
+        self.assertIn("read_workbook_tables", ui_source)
         self.assertIn("ExcelPrintSetSession", ui_source)
         self.assertIn("LoadCustomizedExcelWindow", ui_source)
         self.assertNotIn("def skip_discrepancies", dialogs_source)
+
+    def test_customized_excel_picks_worksheet_columns_and_filters(self):
+        xaml = (COMMAND_DIR / "LoadCustomizedExcelDialog.xaml").read_text(
+            encoding="utf-8")
+        dialogs_source = (COMMAND_DIR / "sheet_manager_dialogs.py").read_text(
+            encoding="utf-8")
+        for name in ("source_b", "filter_b", "clearfilters_b", "source_tb"):
+            self.assertIn('x:Name="{0}"'.format(name), xaml)
+        self.assertTrue((COMMAND_DIR / "ExcelSourceDialog.xaml").exists())
+        self.assertTrue((COMMAND_DIR / "ExcelFilterDialog.xaml").exists())
+        self.assertIn("class ExcelSourceWindow", dialogs_source)
+        self.assertIn("class ExcelFilterWindow", dialogs_source)
+        # A new source must reset staged choices keyed by Excel row.
+        self.assertIn("self._session.set_rows(", dialogs_source)
+        # Template checkboxes: no event attributes inside the DataTemplate.
+        filter_xaml = (COMMAND_DIR / "ExcelFilterDialog.xaml").read_text(
+            encoding="utf-8")
+        template = filter_xaml.split("<DataTemplate>")[1].split(
+            "</DataTemplate>")[0]
+        self.assertNotIn("Click=", template)
 
     def test_customized_excel_can_skip_selected_discrepancies_per_panel(self):
         xaml = (COMMAND_DIR / "LoadCustomizedExcelDialog.xaml").read_text(
