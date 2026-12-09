@@ -96,11 +96,22 @@ class CoordinationReviewIssuesWindow(forms.WPFWindow):
     # -- content ----------------------------------------------------------
 
     def _group_key(self, group):
-        return _safe_text(group.get("kind"))
+        prefix = "note:" if group.get("note") else ""
+        return prefix + _safe_text(group.get("kind"))
 
     def _build_group_header(self, group):
         header = DockPanel()
         header.LastChildFill = True
+
+        if group.get("note"):
+            info = _build_badge(
+                "for information - not an issue",
+                Brushes.WhiteSmoke,
+                Brushes.Gainsboro,
+                Brushes.DimGray,
+            )
+            DockPanel.SetDock(info, Dock.Right)
+            header.Children.Add(info)
 
         if group.get("estimated"):
             estimated = _build_badge(
@@ -177,7 +188,7 @@ class CoordinationReviewIssuesWindow(forms.WPFWindow):
         expander.Margin = Thickness(0, 0, 0, 10)
         expander.Header = self._build_group_header(group)
         group_key = self._group_key(group)
-        expander.IsExpanded = self._expansion_state.get(group_key, True)
+        expander.IsExpanded = self._expansion_state.get(group_key, not group.get("note"))
         expander.Expanded += self._make_expansion_handler(group_key, True)
         expander.Collapsed += self._make_expansion_handler(group_key, False)
 
@@ -194,6 +205,16 @@ class CoordinationReviewIssuesWindow(forms.WPFWindow):
         body.Child = stack
         expander.Content = body
         return expander
+
+    def _build_no_issue_banner(self, monitored, link_label):
+        banner = TextBlock()
+        banner.Text = "No differences found between the {} monitored element(s) and {}.".format(
+            monitored, link_label
+        )
+        banner.FontSize = 14
+        banner.TextWrapping = TextWrapping.Wrap
+        banner.Margin = Thickness(0, 0, 0, 10)
+        return banner
 
     def _set_empty_state(self, is_visible, text):
         self.empty_tb.Visibility = Visibility.Visible if is_visible else Visibility.Collapsed
@@ -222,6 +243,10 @@ class CoordinationReviewIssuesWindow(forms.WPFWindow):
             return
 
         groups = list(self.report.get("groups", []) or [])
+        note_groups = [
+            dict(group, note=True, estimated=False)
+            for group in list(self.report.get("note_groups", []) or [])
+        ]
         summary = "Compared {} monitored element(s) with {}: {} issue(s), {} unchanged.".format(
             monitored,
             link_label,
@@ -232,7 +257,7 @@ class CoordinationReviewIssuesWindow(forms.WPFWindow):
         if offset_text:
             summary = "{} {}".format(summary, offset_text)
 
-        if not groups:
+        if not groups and not note_groups:
             self._set_empty_state(
                 True,
                 "No differences found between the {} monitored element(s) and {}.".format(
@@ -243,7 +268,9 @@ class CoordinationReviewIssuesWindow(forms.WPFWindow):
             return
 
         self._set_empty_state(False, "")
-        for group in groups:
+        if not groups:
+            self.content_sp.Children.Add(self._build_no_issue_banner(monitored, link_label))
+        for group in groups + note_groups:
             self._visible_group_keys.append(self._group_key(group))
             self.content_sp.Children.Add(self._create_group_expander(group))
         self.status_tb.Text = summary

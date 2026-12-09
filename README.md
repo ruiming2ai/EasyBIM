@@ -1491,11 +1491,18 @@ compares the links itself every time the summary opens:
   for Coordination Review to report.
 - Each monitored link is compared with its current contents, in host
   coordinates, across every Copy/Monitor category. Levels and grids are matched
-  by name (a prefix or suffix is tolerated) and reported as moved, deleted in
-  the link, or renamed. Columns, walls, floors, openings and MEP fixtures are
+  by name (a Copy/Monitor prefix or suffix is tolerated) and reported as moved
+  or deleted in the link. Grids are compared in plan only, because a grid's
+  elevation is its vertical extent, not its position. Revit compares against
+  the state accepted when monitoring started, which the API does not expose,
+  so a level offset shared by every matched level is taken as the Copy/Monitor
+  "Offset Level" and is not counted as a move. Columns, walls, floors, openings and MEP fixtures are
   matched to the nearest link element of the same category and reported as
   moved, deleted in the link, or type changed; those rows are estimates and are
   badged as such.
+- Name differences (Copy/Monitor prefixes and suffixes) and link levels or
+  grids that nothing monitors are not Coordination Review issues. They are
+  listed under **for information** in View Issues and are never counted.
 - Every monitored link gets a row, whether or not it has differences, so a
   clean row is a **proved** result rather than the absence of a warning. A link
   Revit did flag also carries a *Revit flagged* badge.

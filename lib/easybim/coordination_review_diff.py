@@ -9,7 +9,16 @@ from plain snapshots of the monitoring host elements and of the link's
 elements (already in host coordinates):
 
 * Levels and grids match by name (Copy/Monitor keeps names, optionally with
-  a prefix or suffix) and are compared by elevation / line position.
+  a prefix or suffix) and are compared by elevation / line position.  Grids
+  are compared in plan only: a grid's Z (its vertical extent) is not part of
+  what Copy/Monitor tracks, and host and link grids rarely share it.
+* Revit compares against the state accepted when monitoring started, which
+  the API does not expose.  A level offset shared by every matched level is
+  therefore taken to be that baseline (the Copy/Monitor "Offset Level"
+  option) and is not counted as a move.
+* Name differences (Copy/Monitor prefixes/suffixes) and link elements that
+  nothing monitors are not Coordination Review issues; they are returned as
+  informational ``notes`` and never counted.
 * Columns, walls, floors, openings and MEP elements match to the nearest
   link element of the same category, so those rows are estimates.
 
@@ -244,57 +253,76 @@ def _issue(kind, host=None, link=None, delta=None, message=""):
 # name matching (levels, grids)
 # ---------------------------------------------------------------------------
 
+def _affix_related(host_key, link_key):
+    return (
+        host_key.startswith(link_key)
+        or host_key.endswith(link_key)
+        or link_key.startswith(host_key)
+        or link_key.endswith(host_key)
+    )
+
+
 def match_by_name(host_items, link_items):
     """Pair host and link items by name; each link item is claimed once.
 
-    Order of preference: exact name, whitespace/case-insensitive name, then
-    a prefix/suffix relation (Copy/Monitor can add either), longest first.
-    Returns ``(pairs, unmatched_hosts, unmatched_links)``.
+    Matching runs in passes over *all* hosts: exact names first, then
+    whitespace/case-insensitive names, then a prefix/suffix relation
+    (Copy/Monitor can add either), longest first.  Running the passes
+    globally keeps a loose match for one host from stealing the exact
+    counterpart of another host.  Returns
+    ``(pairs, unmatched_hosts, unmatched_links)`` with pairs in host order.
     """
+    hosts = list(host_items or [])
     remaining = list(link_items or [])
+    found = {}
+
+    def _pass(test):
+        for host_index, host in enumerate(hosts):
+            if host_index in found:
+                continue
+            for index, link in enumerate(remaining):
+                if test(host, link):
+                    found[host_index] = remaining.pop(index)
+                    break
+
+    _pass(
+        lambda host, link: bool(_safe_text(host.get("name")))
+        and _safe_text(link.get("name")) == _safe_text(host.get("name"))
+    )
+    _pass(
+        lambda host, link: bool(_norm_name(host.get("name")))
+        and _norm_name(link.get("name")) == _norm_name(host.get("name"))
+    )
+
+    candidates = []
+    for host_index, host in enumerate(hosts):
+        if host_index in found:
+            continue
+        host_key = _norm_name(host.get("name"))
+        if not host_key:
+            continue
+        for link_index, link in enumerate(remaining):
+            link_key = _norm_name(link.get("name"))
+            if link_key and _affix_related(host_key, link_key):
+                shorter = min(len(host_key), len(link_key))
+                spare = abs(len(host_key) - len(link_key))
+                candidates.append((-shorter, spare, host_index, link_index))
+    candidates.sort()
+    claimed = set()
+    for _, _, host_index, link_index in candidates:
+        if host_index in found or link_index in claimed:
+            continue
+        found[host_index] = remaining[link_index]
+        claimed.add(link_index)
+    remaining = [link for index, link in enumerate(remaining) if index not in claimed]
+
     pairs = []
     unmatched_hosts = []
-
-    def _claim(index):
-        return remaining.pop(index)
-
-    for host in list(host_items or []):
-        host_name = _safe_text(host.get("name"))
-        host_key = _norm_name(host_name)
-        found = None
-
-        for index, link in enumerate(remaining):
-            if _safe_text(link.get("name")) == host_name and host_name:
-                found = _claim(index)
-                break
-        if found is None and host_key:
-            for index, link in enumerate(remaining):
-                if _norm_name(link.get("name")) == host_key:
-                    found = _claim(index)
-                    break
-        if found is None and host_key:
-            best_index, best_len = None, 0
-            for index, link in enumerate(remaining):
-                link_key = _norm_name(link.get("name"))
-                if not link_key:
-                    continue
-                shorter = min(len(host_key), len(link_key))
-                related = (
-                    host_key.startswith(link_key)
-                    or host_key.endswith(link_key)
-                    or link_key.startswith(host_key)
-                    or link_key.endswith(host_key)
-                )
-                if related and shorter > best_len:
-                    best_index, best_len = index, shorter
-            if best_index is not None:
-                found = _claim(best_index)
-
-        if found is None:
-            unmatched_hosts.append(host)
+    for host_index, host in enumerate(hosts):
+        if host_index in found:
+            pairs.append((host, found[host_index]))
         else:
-            pairs.append((host, found))
-
+            unmatched_hosts.append(host)
     return pairs, unmatched_hosts, remaining
 
 
@@ -302,42 +330,63 @@ def match_by_name(host_items, link_items):
 # levels
 # ---------------------------------------------------------------------------
 
+def _name_note(host, link):
+    return _issue(
+        KIND_NAME_DIFFERS,
+        host,
+        link,
+        message="{0} is named '{1}' in the link.".format(_label(host), _safe_text(link.get("name"))),
+    )
+
+
+def _unmonitored_note(link):
+    return _issue(
+        KIND_NEW_IN_LINK,
+        None,
+        link,
+        message="{0} exists in the link but is not monitored in this model.".format(_label(link)),
+    )
+
+
 def _compare_levels(host_levels, link_levels, tolerance, fmt):
     issues = []
+    notes = []
     ok_count = 0
-    deltas = []
     pairs, unmatched_hosts, unmatched_links = match_by_name(host_levels, link_levels)
 
+    measured = []
     for host, link in pairs:
+        if _safe_text(host.get("name")) != _safe_text(link.get("name")):
+            notes.append(_name_note(host, link))
         host_elevation = _safe_float(host.get("elevation"))
         link_elevation = _safe_float(link.get("elevation"))
-        if _safe_text(host.get("name")) != _safe_text(link.get("name")):
-            issues.append(
-                _issue(
-                    KIND_NAME_DIFFERS,
-                    host,
-                    link,
-                    message="{0} is named '{1}' in the link.".format(
-                        _label(host), _safe_text(link.get("name"))
-                    ),
-                )
-            )
         if host_elevation is None or link_elevation is None:
             ok_count += 1
             continue
-        delta = link_elevation - host_elevation
-        deltas.append(delta)
-        if abs(delta) > tolerance:
+        measured.append((host, link, host_elevation, link_elevation, link_elevation - host_elevation))
+
+    # Every matched level off by the same amount is the Copy/Monitor
+    # "Offset Level" baseline, not a move (Revit reports nothing for it).
+    level_offset = 0.0
+    if measured and abs(measured[0][4]) > tolerance:
+        first = measured[0][4]
+        if all(abs(row[4] - first) <= tolerance for row in measured):
+            level_offset = first
+
+    for host, link, host_elevation, link_elevation, delta in measured:
+        moved = delta - level_offset
+        if abs(moved) > tolerance:
             issues.append(
                 _issue(
                     KIND_LEVEL_MOVED,
                     host,
                     link,
                     delta,
-                    "{0} moved by {1} in the link (host {2}, link {3}).".format(
+                    "{0} moved by {1} in the link (host {2}, link '{3}' {4}).".format(
                         _label(host),
                         _signed(delta, fmt),
                         fmt(host_elevation),
+                        _safe_text(link.get("name")),
                         fmt(link_elevation),
                     ),
                 )
@@ -373,37 +422,41 @@ def _compare_levels(host_levels, link_levels, tolerance, fmt):
         )
 
     for link in unmatched_links:
-        issues.append(
-            _issue(
-                KIND_NEW_IN_LINK,
-                None,
-                link,
-                message="{0} exists in the link but is not monitored in this model.".format(
-                    _label(link)
-                ),
-            )
-        )
+        notes.append(_unmonitored_note(link))
 
-    level_offset = 0.0
-    if deltas and abs(deltas[0]) > tolerance:
-        if all(abs(delta - deltas[0]) <= tolerance for delta in deltas):
-            level_offset = deltas[0]
-
-    return issues, ok_count, level_offset
+    return issues, notes, ok_count, level_offset
 
 
 # ---------------------------------------------------------------------------
 # grids
 # ---------------------------------------------------------------------------
 
+def _flat(point):
+    return (point[0], point[1], 0.0)
+
+
 def _grid_distance(host, link):
-    """``(distance, comparable)``; ``comparable`` False when geometry kinds differ."""
+    """``(distance, comparable)`` in plan; ``comparable`` False when shapes differ.
+
+    Z is dropped: a grid's curve sits at whatever elevation its vertical
+    extent starts, which differs freely between host and link without the
+    grid having moved.
+    """
     host_curve, link_curve = _curve(host), _curve(link)
     if host_curve is not None and link_curve is not None:
-        return _line_distance(host_curve, link_curve), True
+        return (
+            _line_distance(
+                (_flat(host_curve[0]), _flat(host_curve[1])),
+                (_flat(link_curve[0]), _flat(link_curve[1])),
+            ),
+            True,
+        )
     host_arc, link_arc = _arc(host), _arc(link)
     if host_arc is not None and link_arc is not None:
-        return max(_dist(host_arc[0], link_arc[0]), abs(host_arc[1] - link_arc[1])), True
+        return (
+            max(_dist(_flat(host_arc[0]), _flat(link_arc[0])), abs(host_arc[1] - link_arc[1])),
+            True,
+        )
     if (host_curve is None and host_arc is None) or (link_curve is None and link_arc is None):
         return 0.0, True
     return None, False
@@ -411,21 +464,13 @@ def _grid_distance(host, link):
 
 def _compare_grids(host_grids, link_grids, tolerance, fmt):
     issues = []
+    notes = []
     ok_count = 0
     pairs, unmatched_hosts, unmatched_links = match_by_name(host_grids, link_grids)
 
     for host, link in pairs:
         if _safe_text(host.get("name")) != _safe_text(link.get("name")):
-            issues.append(
-                _issue(
-                    KIND_NAME_DIFFERS,
-                    host,
-                    link,
-                    message="{0} is named '{1}' in the link.".format(
-                        _label(host), _safe_text(link.get("name"))
-                    ),
-                )
-            )
+            notes.append(_name_note(host, link))
         distance, comparable = _grid_distance(host, link)
         if not comparable:
             issues.append(
@@ -463,18 +508,9 @@ def _compare_grids(host_grids, link_grids, tolerance, fmt):
         )
 
     for link in unmatched_links:
-        issues.append(
-            _issue(
-                KIND_NEW_IN_LINK,
-                None,
-                link,
-                message="{0} exists in the link but is not monitored in this model.".format(
-                    _label(link)
-                ),
-            )
-        )
+        notes.append(_unmonitored_note(link))
 
-    return issues, ok_count
+    return issues, notes, ok_count
 
 
 # ---------------------------------------------------------------------------
@@ -596,11 +632,12 @@ def compare(
 ):
     """Compare monitoring host snapshots with link snapshots.
 
-    Returns ``issues`` (ordered by kind, category, name), ``ok_count``,
-    ``monitored_count``, ``estimated_count`` and ``level_offset_ft`` (the
-    common elevation delta when every matched level differs by the same
-    amount, which usually means a Copy/Monitor level offset - the level rows
-    are still reported so nothing is hidden).
+    Returns ``issues`` (ordered by kind, category, name), ``notes``
+    (informational rows that Revit does not report: name differences and
+    link elements nothing monitors), ``ok_count``, ``monitored_count``,
+    ``estimated_count`` and ``level_offset_ft`` (the common elevation delta
+    when every matched level differs by the same amount - the Copy/Monitor
+    level offset, which is treated as the baseline and not counted).
     """
     fmt = format_length if callable(format_length) else _default_format
     tolerance = float(tolerance_ft)
@@ -611,16 +648,20 @@ def compare(
     issues = []
     ok_count = 0
 
-    level_issues, level_ok, level_offset = _compare_levels(
+    notes = []
+
+    level_issues, level_notes, level_ok, level_offset = _compare_levels(
         hosts.get(CATEGORY_LEVEL, []), links.get(CATEGORY_LEVEL, []), tolerance, fmt
     )
     issues.extend(level_issues)
+    notes.extend(level_notes)
     ok_count += level_ok
 
-    grid_issues, grid_ok = _compare_grids(
+    grid_issues, grid_notes, grid_ok = _compare_grids(
         hosts.get(CATEGORY_GRID, []), links.get(CATEGORY_GRID, []), tolerance, fmt
     )
     issues.extend(grid_issues)
+    notes.extend(grid_notes)
     ok_count += grid_ok
 
     for category in sorted(hosts.keys()):
@@ -633,17 +674,21 @@ def compare(
         ok_count += category_ok
 
     order = dict((kind, index) for index, kind in enumerate(KIND_ORDER))
-    issues.sort(
-        key=lambda issue: (
+
+    def _sort_key(issue):
+        return (
             order.get(issue.get("kind"), len(order)),
             _safe_text(issue.get("category")).lower(),
             _norm_name(issue.get("host_name") or issue.get("link_name")),
             _safe_text(issue.get("host_id") or issue.get("link_id")),
         )
-    )
+
+    issues.sort(key=_sort_key)
+    notes.sort(key=_sort_key)
 
     return {
         "issues": issues,
+        "notes": notes,
         "ok_count": ok_count,
         "monitored_count": len(list(host_items or [])),
         "estimated_count": len([issue for issue in issues if issue.get("estimated")]),

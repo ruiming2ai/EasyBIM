@@ -498,6 +498,9 @@ def build_link_issue_report(doc, link_instance, db=None, format_length=None):
         "level_offset_text": "",
         "issues": [],
         "groups": [],
+        "notes": [],
+        "note_groups": [],
+        "note_count": 0,
         "error": "",
     }
     if doc is None or link_instance is None:
@@ -524,10 +527,13 @@ def build_link_issue_report(doc, link_instance, db=None, format_length=None):
     report["issues"] = result["issues"]
     report["issue_count"] = len(result["issues"])
     report["groups"] = diff.group_issues(result["issues"])
+    report["notes"] = list(result.get("notes", []) or [])
+    report["note_count"] = len(report["notes"])
+    report["note_groups"] = diff.group_issues(report["notes"])
     report["level_offset_ft"] = result["level_offset_ft"]
     if abs(result["level_offset_ft"]) > 0:
         report["level_offset_text"] = (
-            "Every matched level differs by the same {0}; this is usually a "
-            "Copy/Monitor level offset rather than a move."
+            "Every matched level is offset by the same {0} in the link; this is "
+            "the Copy/Monitor level offset, so it is not counted as a move."
         ).format(diff._signed(result["level_offset_ft"], fmt))
     return report

@@ -122,25 +122,63 @@ class LevelComparisonTests(unittest.TestCase):
         self.assertIn("Level 'Roof' was not found in the link", missing["message"])
         self.assertIn("Nearest link level is 'Parapet', 1.0000 ft away", missing["message"])
 
-    def test_unmonitored_link_levels_are_informational(self):
+    def test_unmonitored_link_levels_are_notes_not_issues(self):
         result = self.module.compare([_level(1, "L1", 0.0)], [_level(11, "L1", 0.0), _level(12, "L2", 10.0)])
-        self.assertEqual(_kinds(result), ["new_in_link"])
-        self.assertEqual(result["issues"][0]["link_id"], 12)
-        self.assertIsNone(result["issues"][0]["host_id"])
+        self.assertEqual(result["issues"], [])
+        self.assertEqual([n["kind"] for n in result["notes"]], ["new_in_link"])
+        self.assertEqual(result["notes"][0]["link_id"], 12)
+        self.assertIsNone(result["notes"][0]["host_id"])
 
-    def test_renamed_level_is_reported_and_still_compared(self):
-        result = self.module.compare([_level(1, "Level 1", 0.0)], [_level(11, "LEVEL 1", 2.0)])
-        self.assertEqual(sorted(_kinds(result)), ["level_moved", "name_differs"])
-        renamed = [i for i in result["issues"] if i["kind"] == "name_differs"][0]
-        self.assertIn("is named 'LEVEL 1' in the link", renamed["message"])
+    def test_renamed_level_is_a_note_and_still_compared(self):
+        result = self.module.compare(
+            [_level(1, "Level 1", 0.0), _level(2, "Level 2", 10.0)],
+            [_level(11, "LEVEL 1", 2.0), _level(12, "Level 2", 10.0)],
+        )
+        self.assertEqual(_kinds(result), ["level_moved"])
+        self.assertEqual([n["kind"] for n in result["notes"]], ["name_differs"])
+        self.assertIn("is named 'LEVEL 1' in the link", result["notes"][0]["message"])
 
-    def test_common_offset_is_flagged_but_rows_are_kept(self):
+    def test_copy_monitor_prefix_is_not_an_issue(self):
+        result = self.module.compare(
+            [_level(1, "A-Level 1", 0.0), _grid(2, "A-1", (0, 0, 0), (0, 100, 0))],
+            [_level(11, "Level 1", 0.0), _grid(12, "1", (0, 0, 0), (0, 100, 0))],
+        )
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["ok_count"], 2)
+        self.assertEqual(len(result["notes"]), 2)
+
+    def test_common_offset_is_the_baseline_not_a_move(self):
         result = self.module.compare(
             [_level(1, "L1", 0.0), _level(2, "L2", 10.0), _level(3, "L3", 20.0)],
             [_level(11, "L1", 0.5), _level(12, "L2", 10.5), _level(13, "L3", 20.5)],
         )
-        self.assertEqual(_kinds(result), ["level_moved"] * 3)
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["ok_count"], 3)
         self.assertAlmostEqual(result["level_offset_ft"], 0.5)
+
+    def test_single_offset_level_is_treated_as_copy_monitor_offset(self):
+        result = self.module.compare(
+            [_level(1, "PENTHOUSE ROOF (CUP)", 38.8333)],
+            [_level(11, "PENTHOUSE ROOF (CUP)", 35.8333)],
+        )
+        self.assertEqual(result["issues"], [])
+        self.assertAlmostEqual(result["level_offset_ft"], -3.0)
+
+    def test_level_off_the_common_offset_is_reported(self):
+        result = self.module.compare(
+            [_level(1, "L1", 0.0), _level(2, "L2", 10.0), _level(3, "L3", 20.0)],
+            [_level(11, "L1", 0.0), _level(12, "L2", 10.0), _level(13, "L3", 17.0)],
+        )
+        self.assertEqual(_kinds(result), ["level_moved"])
+        self.assertIn("link 'L3'", result["issues"][0]["message"])
+
+    def test_loose_match_does_not_steal_another_hosts_exact_name(self):
+        pairs, unmatched_hosts, _ = self.module.match_by_name(
+            [_level(1, "ROOF", 40.0), _level(2, "PENTHOUSE ROOF", 50.0)],
+            [_level(11, "PENTHOUSE ROOF", 50.0), _level(12, "ROOF (CUP)", 40.0)],
+        )
+        self.assertEqual(sorted((h["id"], l["id"]) for h, l in pairs), [(1, 12), (2, 11)])
+        self.assertEqual(unmatched_hosts, [])
 
     def test_mixed_deltas_have_no_common_offset(self):
         result = self.module.compare(
@@ -201,7 +239,25 @@ class GridComparisonTests(unittest.TestCase):
             [_grid(1, "A", (0, 0, 0), (0, 100, 0))],
             [_grid(11, "B", (5, 0, 0), (5, 100, 0))],
         )
-        self.assertEqual(_kinds(result), ["grid_missing", "new_in_link"])
+        self.assertEqual(_kinds(result), ["grid_missing"])
+        self.assertEqual([n["kind"] for n in result["notes"]], ["new_in_link"])
+
+    def test_grid_elevation_difference_is_ignored(self):
+        # Every grid in the screenshot "moved by 9' - 4"": only their Z differed.
+        result = self.module.compare(
+            [_grid(1, "A", (0, 0, 0), (0, 100, 0)), _grid(2, "1", (0, 0, 0), (100, 0, 0))],
+            [_grid(11, "A", (0, 0, -9.3333), (0, 100, -9.3333)),
+             _grid(12, "1", (0, 0, -9.3333), (100, 0, -9.3333))],
+        )
+        self.assertEqual(result["issues"], [])
+        self.assertEqual(result["ok_count"], 2)
+
+    def test_arc_grid_elevation_difference_is_ignored(self):
+        result = self.module.compare(
+            [_arc_grid(1, "R1", (0, 0, 0), 50.0)],
+            [_arc_grid(11, "R1", (0, 0, 12.0), 50.0)],
+        )
+        self.assertEqual(result["issues"], [])
 
 
 class ElementComparisonTests(unittest.TestCase):
@@ -333,12 +389,14 @@ class ReportShapeTests(unittest.TestCase):
                 _grid(2, "B", (0, 0, 0), (0, 10, 0)),
                 _grid(3, "A", (5, 0, 0), (5, 10, 0)),
                 _level(4, "L1", 0.0),
+                _level(5, "L2", 10.0),
             ],
             [
                 _item(11, "Column", type_name="C", point=(3, 4, 0)),
                 _grid(12, "B", (1, 0, 0), (1, 10, 0)),
                 _grid(13, "A", (7, 0, 0), (7, 10, 0)),
                 _level(14, "L1", 1.0),
+                _level(15, "L2", 10.0),
             ],
         )
         self.assertEqual(_kinds(result), ["level_moved", "grid_moved", "grid_moved", "element_moved"])
@@ -347,16 +405,16 @@ class ReportShapeTests(unittest.TestCase):
 
     def test_custom_length_formatter_is_used(self):
         result = self.module.compare(
-            [_level(1, "L1", 0.0)],
-            [_level(11, "L1", 1.0)],
+            [_level(1, "L1", 0.0), _level(2, "L2", 10.0)],
+            [_level(11, "L1", 1.0), _level(12, "L2", 10.0)],
             format_length=lambda value: "{0:.0f} mm".format(value * 304.8),
         )
         self.assertIn("moved by +305 mm", result["issues"][0]["message"])
 
     def test_group_issues_keeps_display_order_and_titles(self):
         result = self.module.compare(
-            [_item(1, "Column", type_name="C", point=(0, 0, 0)), _level(2, "L1", 0.0)],
-            [_item(11, "Column", type_name="D", point=(0, 0, 0)), _level(12, "L1", 2.0)],
+            [_item(1, "Column", type_name="C", point=(0, 0, 0)), _level(2, "L1", 0.0), _level(3, "L2", 9.0)],
+            [_item(11, "Column", type_name="D", point=(0, 0, 0)), _level(12, "L1", 2.0), _level(13, "L2", 9.0)],
         )
         groups = self.module.group_issues(result["issues"])
         self.assertEqual([g["kind"] for g in groups], ["level_moved", "type_changed"])

@@ -453,11 +453,14 @@ class BuildReportTests(unittest.TestCase):
         self.assertEqual(report["doc_title"], "Host.rvt")
         self.assertEqual(report["monitored_count"], 7)
         kinds = [issue["kind"] for issue in report["issues"]]
-        self.assertEqual(kinds, ["level_moved", "type_changed", "new_in_link"])
-        self.assertEqual(report["issue_count"], 3)
+        self.assertEqual(kinds, ["level_moved", "type_changed"])
+        self.assertEqual(report["issue_count"], 2)
         self.assertEqual(report["ok_count"], 5)
         self.assertEqual(report["estimated_count"], 1)
         self.assertEqual([group["kind"] for group in report["groups"]], kinds)
+        self.assertEqual([note["kind"] for note in report["notes"]], ["new_in_link"])
+        self.assertEqual(report["note_count"], 1)
+        self.assertEqual([group["kind"] for group in report["note_groups"]], ["new_in_link"])
         moved = report["issues"][0]
         self.assertEqual((moved["host_id"], moved["link_id"]), (2, 102))
         self.assertIn("Level 'Level 2' moved by +0.5000 ft", moved["message"])
@@ -479,8 +482,9 @@ class BuildReportTests(unittest.TestCase):
         link = FakeLinkInstance(LINK_ID, "ARCH.rvt : 1", link_doc, FakeTransform(0, 0, 0.5))
         report = self.module.build_link_issue_report(self.doc, link, db=FakeDB)
         level_issues = [i for i in report["issues"] if i["kind"] == "level_moved"]
-        self.assertEqual(len(level_issues), 2)
-        self.assertIn("Every matched level differs by the same +0.5000 ft", report["level_offset_text"])
+        self.assertEqual(level_issues, [])
+        self.assertIn("offset by the same +0.5000 ft", report["level_offset_text"])
+        self.assertIn("not counted", report["level_offset_text"])
 
     def test_unloaded_link_reports_error(self):
         link = FakeLinkInstance(LINK_ID, "ARCH.rvt : 1", None)
