@@ -327,3 +327,16 @@ def select_element(uidoc, element, db=None):
             "that shows it."
         ).format(element_id_int)
     return result
+
+
+def select_link(uidoc, doc, link_id, db=None):
+    """Select a link instance so Revit's own Coordination Review can act on it.
+
+    ``link_id`` may be the link instance or its ``RevitLinkType``; the placed
+    instance is what Revit's tools act on.  Returns ``select_element``'s dict.
+    """
+    db = db if db is not None else _import_revit_db()
+    instance, error = resolve_link_instance(doc, link_id, db)
+    if instance is None:
+        return {"selected": False, "visible": False, "framed": False, "message": error}
+    return select_element(uidoc, instance, db)

@@ -116,6 +116,19 @@ class CoordinationReviewWindow(forms.WPFWindow):
         view_btn.Click += self._make_view_issues_handler(link_record.get("link_id"))
         header.Children.Add(view_btn)
 
+        select_btn = Button()
+        select_btn.Content = "Select Link"
+        select_btn.Width = 100
+        select_btn.Height = 28
+        select_btn.Margin = Thickness(12, 0, 0, 0)
+        select_btn.ToolTip = (
+            "Select this link in Revit and close this window, so Revit's own "
+            "Coordination Review button can be clicked for it."
+        )
+        DockPanel.SetDock(select_btn, Dock.Right)
+        select_btn.Click += self._make_select_link_handler(link_record.get("link_id"))
+        header.Children.Add(select_btn)
+
         kind = _safe_text(link_record.get("kind"))
         if kind == coordination_review_model.KIND_PROBLEM:
             badge = _build_badge(
@@ -170,6 +183,13 @@ class CoordinationReviewWindow(forms.WPFWindow):
         def _handler(sender, args):
             del sender, args
             self._view_issues(link_id)
+
+        return _handler
+
+    def _make_select_link_handler(self, link_id):
+        def _handler(sender, args):
+            del sender, args
+            self._select_link(link_id)
 
         return _handler
 
@@ -277,28 +297,48 @@ class CoordinationReviewWindow(forms.WPFWindow):
 
         self.status_tb.Text = _safe_text(summary.get("status")) or DEFAULT_STATUS_TEXT
 
-    def _view_issues(self, link_id):
-        element_id_int = _safe_int(link_id)
-        if element_id_int is None:
-            self.status_tb.Text = "Could not resolve the selected link id."
-            return
-
+    def _resolve_active_uidoc(self, action):
+        """Return True when the report document is the active UI document."""
         # Resolve the UI document now, not at construction: at file open the
         # window is raised from the Idling delegate, whose application object
         # may be a UIControlledApplication without an ActiveUIDocument.
         self.uidoc = coordination_review_show.resolve_uidoc(self.uiapp, self.doc)
         if not self.uidoc or not self.doc:
             self.status_tb.Text = (
-                "View Issues is unavailable because there is no active Revit UI document."
+                "{} is unavailable because there is no active Revit UI document.".format(action)
             )
-            return
+            return False
 
         active_doc = getattr(self.uidoc, "Document", None)
         if not _same_doc(active_doc, self.doc):
             self.status_tb.Text = (
-                "View Issues is only available when the report document is the active "
-                "Revit document."
+                "{} is only available when the report document is the active "
+                "Revit document.".format(action)
             )
+            return False
+        return True
+
+    def _select_link(self, link_id):
+        if _safe_int(link_id) is None:
+            self.status_tb.Text = "Could not resolve the selected link id."
+            return
+        if not self._resolve_active_uidoc("Select Link"):
+            return
+
+        result = coordination_review_show.select_link(self.uidoc, self.doc, link_id)
+        if not result.get("selected"):
+            self.status_tb.Text = _safe_text(result.get("message")) or "Could not select the link."
+            return
+        # The dialog is modal: Revit's ribbon only takes the click once it closes.
+        self.Close()
+
+    def _view_issues(self, link_id):
+        element_id_int = _safe_int(link_id)
+        if element_id_int is None:
+            self.status_tb.Text = "Could not resolve the selected link id."
+            return
+
+        if not self._resolve_active_uidoc("View Issues"):
             return
 
         record = None

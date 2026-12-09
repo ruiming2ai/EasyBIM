@@ -1502,6 +1502,8 @@ compares the links itself every time the summary opens:
 - **View Issues** on any link opens the full detail, where **Show** selects the
   host element and frames it in the current view (no other views are opened)
   and **Refresh** recomputes that link.
+- **Select Link** selects that link instance in Revit and closes the window,
+  so Revit's own Coordination Review button can be clicked for it straight away.
 
 Because the comparison is the detector, the two empty states are honest:
 "Nothing in this model uses Copy/Monitor", or "No differences found across N

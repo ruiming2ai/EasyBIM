@@ -302,5 +302,36 @@ class SelectElementTests(unittest.TestCase):
         self.assertIn("no active Revit UI document", result["message"])
 
 
+class SelectLinkTests(unittest.TestCase):
+    """Select Link hands the link to Revit's own Coordination Review."""
+
+    def setUp(self):
+        self.module = _load_module()
+        self.doc, _, _, _, _ = _fixture()
+        self.uidoc = FakeUIDocument()
+
+    def test_link_instance_is_selected(self):
+        result = self.module.select_link(self.uidoc, self.doc, 11, db=FakeDB)
+        self.assertTrue(result["selected"])
+        self.assertEqual([int(i) for i in self.uidoc.Selection.ids], [11])
+
+    def test_link_type_id_selects_its_placed_instance(self):
+        result = self.module.select_link(self.uidoc, self.doc, 10, db=FakeDB)
+        self.assertTrue(result["selected"])
+        self.assertEqual([int(i) for i in self.uidoc.Selection.ids], [11])
+
+    def test_unplaced_link_type_selects_nothing(self):
+        result = self.module.select_link(self.uidoc, self.doc, 20, db=FakeDB)
+        self.assertFalse(result["selected"])
+        self.assertIsNone(self.uidoc.Selection.ids)
+        self.assertIn("no placed link instance", result["message"])
+
+    def test_non_link_element_is_not_selected(self):
+        result = self.module.select_link(self.uidoc, self.doc, 30, db=FakeDB)
+        self.assertFalse(result["selected"])
+        self.assertIsNone(self.uidoc.Selection.ids)
+        self.assertIn("not a Revit link", result["message"])
+
+
 if __name__ == "__main__":
     unittest.main()
