@@ -303,38 +303,93 @@ def _extract_crop_settings(source_view):
     return settings, ""
 
 
+def _scope_box_param(view):
+    if SCOPE_BOX_BIP is None:
+        return None
+    try:
+        return view.get_Parameter(SCOPE_BOX_BIP)
+    except Exception:
+        return None
+
+
+def _current_scope_box_int(param):
+    try:
+        value = _eid_int(param.AsElementId())
+    except Exception:
+        return None
+    return -1 if value in (None, -1) else value
+
+
+def _template_name(view):
+    try:
+        template_id = view.ViewTemplateId
+        if _eid_int(template_id) in (None, -1):
+            return ""
+        template = view.Document.GetElement(template_id)
+        return _safe_text(getattr(template, "Name", "")) if template is not None else ""
+    except Exception:
+        return ""
+
+
+def _read_only_scope_reason(view):
+    template_name = _template_name(view)
+    if template_name:
+        return (
+            "Scope Box is controlled by view template '{}'. Untick Scope Box in that "
+            "template (or remove the template from the view) and run View Align again."
+        ).format(template_name)
+    return "Target scope box parameter is read-only."
+
+
 def _set_scope_box(view, scope_box_id):
+    target_eid = scope_box_id if scope_box_id else INVALID_EID
+    param = _scope_box_param(view)
+    target_int = _eid_int(target_eid)
+    target_int = -1 if target_int in (None, -1) else target_int
+    # Already the wanted value: nothing to write, so a locked parameter is fine.
+    if param is not None and _current_scope_box_int(param) == target_int:
+        return True, ""
+
     ok, reason = _can_set_scope_box(view)
     if not ok:
         return False, reason
 
-    target_eid = scope_box_id if scope_box_id else INVALID_EID
     try:
-        view.get_Parameter(SCOPE_BOX_BIP).Set(target_eid)
+        param.Set(target_eid)
         return True, ""
     except Exception as ex:
         return False, "Failed setting scope box: {}".format(ex)
 
 
-def _can_set_scope_box(view):
+def _can_set_scope_box(view, scope_box_id=None, check_value=False):
     if SCOPE_BOX_BIP is None:
         return False, "Scope box parameter is not available in this Revit version."
 
-    try:
-        param = view.get_Parameter(SCOPE_BOX_BIP)
-    except Exception:
-        param = None
-
+    param = _scope_box_param(view)
     if not param:
         return False, "Target view does not support scope box."
 
     if param.IsReadOnly:
-        return False, "Target scope box parameter is read-only."
+        if check_value:
+            target_int = _eid_int(scope_box_id) if scope_box_id else -1
+            target_int = -1 if target_int in (None, -1) else target_int
+            if _current_scope_box_int(param) == target_int:
+                return True, ""
+        return False, _read_only_scope_reason(view)
     return True, ""
 
 
 def _clear_scope_box(view):
+    if _scope_box_param(view) is None:
+        return True, ""
     return _set_scope_box(view, INVALID_EID)
+
+
+def _can_clear_scope_box(view):
+    """A view without a scope box needs no clearing, even when it is locked."""
+    if _scope_box_param(view) is None:
+        return True, ""
+    return _can_set_scope_box(view, INVALID_EID, check_value=True)
 
 
 def _copy_crop_settings(target_view, crop_settings):
@@ -1619,7 +1674,9 @@ class ViewAlignWindow(forms.WPFWindow):
                         "Assign Scope Box requires a reference scope box from the active document.",
                         "precheck",
                     )
-                ok_scope, scope_reason = _can_set_scope_box(view)
+                ok_scope, scope_reason = _can_set_scope_box(
+                    view, ref_scope_box_id, check_value=True
+                )
                 if not ok_scope:
                     has_row_issue = True
                     self._add_issue(stats, row, scope_reason, "precheck")
@@ -1629,6 +1686,18 @@ class ViewAlignWindow(forms.WPFWindow):
                 if not ok_crop:
                     has_row_issue = True
                     self._add_issue(stats, row, crop_reason, "precheck")
+                else:
+                    ok_clear, clear_reason = _can_clear_scope_box(view)
+                    if not ok_clear:
+                        has_row_issue = True
+                        self._add_issue(
+                            stats,
+                            row,
+                            "Assign Crop Region must remove the scope box first: {}".format(
+                                clear_reason
+                            ),
+                            "precheck",
+                        )
 
             if options.match_viewport_type:
                 ok_type, type_reason = _can_match_viewport_type(viewport, ref_viewport_type_id)
